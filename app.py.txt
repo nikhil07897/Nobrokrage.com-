@@ -1,0 +1,174 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import re
+import time
+
+st.set_page_config(
+    page_title="NoBrokerage Property Chat",
+    page_icon="🤖",
+    layout="centered"
+)
+
+DATA_PATH = "./"
+
+@st.cache_data
+def load_and_preprocess_data():
+    try:
+        df_project = pd.read_csv(DATA_PATH + "project.csv")
+        df_address = pd.read_csv(DATA_PATH + "ProjectAddress.csv")
+        df_config = pd.read_csv(DATA_PATH + "ProjectConfiguration.csv")
+        df_variant = pd.read_csv(DATA_PATH + "ProjectConfigurationVariant.csv")
+
+        merged_df = pd.merge(df_variant, df_config, left_on='configurationId', right_on='id', suffixes=('_variant', '_config'))
+        merged_df = pd.merge(merged_df, df_project, left_on='projectId', right_on='id', suffixes=('_config_variant', '_project'))
+        merged_df = pd.merge(merged_df, df_address, on='projectId', suffixes=('_project_main', '_address'))
+
+        def extract_city(address):
+            if pd.isna(address): return None
+            address_low = str(address).lower()
+            if 'pune' in address_low: return 'pune'
+            if 'mumbai' in address_low: return 'mumbai'
+            return None
+
+        merged_df['city'] = merged_df['fullAddress'].apply(extract_city)
+        merged_df.rename(columns={'type': 'bhk'}, inplace=True)
+
+        final_columns = [
+            'projectName', 'city', 'fullAddress', 'pincode', 'bhk',
+            'price', 'status', 'slug', 'carpetArea', 'bathrooms'
+        ]
+        existing_columns = [col for col in final_columns if col in merged_df.columns]
+        data = merged_df[existing_columns].copy()
+
+        data.drop_duplicates(inplace=True)
+        data['price'] = pd.to_numeric(data['price'], errors='coerce')
+        data['bhk'] = data['bhk'].str.upper().str.replace(" ", "")
+
+        return data
+
+    except FileNotFoundError as e:
+        st.error(f"ERROR: Could not find a required data file. Please ensure all 4 CSV files are in the GitHub repository.")
+        st.error(f"Details: {e}")
+        return None
+    except Exception as e:
+        st.error(f"An error occurred during data processing: {e}")
+        return None
+
+def format_price(price_num):
+    if pd.isna(price_num): return "N/A"
+    price_num = float(price_num)
+    if price_num >= 10000000: return f"₹{price_num / 10000000:.2f} Cr"
+    elif price_num >= 100000: return f"₹{price_num / 100000:.2f} L"
+    else: return f"₹{price_num:,.0f}"
+
+def parse_query(query):
+    query_low = query.lower()
+    filters = {'city': None, 'bhk': None, 'budget_max': None, 'status': None}
+
+    if 'pune' in query_low: filters['city'] = 'pune'
+    elif 'mumbai' in query_low: filters['city'] = 'mumbai'
+
+    bhk_match = re.search(r'(\d\.?\d?)\s*bhk', query_low)
+    if bhk_match: filters['bhk'] = f"{bhk_match.group(1)}BHK".upper()
+
+    budget_match = re.search(r'(under|below|less than)\s*₹?\s*([\d\.]+)\s*(cr|lakh|l)', query_low)
+    if budget_match:
+        value = float(budget_match.group(2))
+        unit = budget_match.group(3)
+        if unit == 'cr': filters['budget_max'] = value * 10000000
+        elif unit in ['lakh', 'l']: filters['budget_max'] = value * 100000
+
+    if 'ready' in query_low or 'ready to move' in query_low: filters['status'] = 'READY_TO_MOVE'
+    elif 'under construction' in query_low or 'uc' in query_low: filters['status'] = 'UNDER_CONSTRUCTION'
+
+    return filters
+
+def generate_chatbot_response(user_query, merged_data):
+    if merged_data is None:
+        return "Error: The property database could not be loaded. Please check the CSV files."
+
+    filters = parse_query(user_query)
+    results_df = merged_data.copy()
+
+    if filters['city']: results_df = results_df[results_df['city'] == filters['city']]
+    if filters['bhk']: results_df = results_df[results_df['bhk'].str.contains(filters['bhk'], na=False)]
+    if filters['budget_max']: results_df = results_df[results_df['price'] <= filters['budget_max']]
+    if filters['status']: results_df = results_df[results_df['status'] == filters['status']]
+
+    num_results = len(results_df)
+    query_desc_parts = []
+    if filters['bhk']: query_desc_parts.append(filters['bhk'])
+    if filters['city']: query_desc_parts.append(f"in {filters['city'].capitalize()}")
+    if filters['budget_max']: query_desc_parts.append(f"under {format_price(filters['budget_max'])}")
+    if filters['status']:
+        status_text = "ready-to-move" if filters['status'] == 'READY_TO_MOVE' else "under construction"
+        query_desc_parts.append(status_text)
+    query_description = " ".join(query_desc_parts) if query_desc_parts else "all properties"
+
+    if num_results == 0:
+        return f"Sorry, no matching {query_description} properties were found. You could try broadening your search.", ""
+
+    min_price = results_df['price'].min()
+    max_price = results_df['price'].max()
+    summary = f"I found {num_results} properties for {query_description}. Prices range from {format_price(min_price)} to {format_price(max_price)}. "
+
+    cards = ""
+    for _, row in results_df.head(5).iterrows():
+        cards += f'''
+        <div style="border: 1px solid #e6e6e6; border-radius: 10px; padding: 15px; margin-bottom: 15px;">
+            <h3 style="margin-top: 0;">{row['projectName']}</h3>
+            <p><strong>Details:</strong> {row['bhk']} | {row['status'].replace('_', ' ').title()}<br>
+            <strong>Price:</strong> {format_price(row['price'])}<br>
+            <strong>Location:</strong> {row['fullAddress']}<br>
+            <strong>Link:</strong> <a href="/project/{row['slug']}" target="_blank">View Project</a></p>
+        </div>
+        '''
+    return summary, cards
+
+st.title("🤖 NoBrokerage Property Chat")
+st.markdown("Ask me to find properties from our database using natural language. Try one of the examples below!")
+
+data = load_and_preprocess_data()
+
+example_queries = [
+    "3BHK flat in Pune under ₹1.2 Cr",
+    "ready to move 2BHK in Mumbai under 2 Cr",
+    "properties in Pune",
+]
+cols = st.columns(len(example_queries))
+for i, query in enumerate(example_queries):
+    if cols[i].button(query):
+        st.session_state.prefilled_input = query
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        if "cards" in message and message["cards"]:
+            st.markdown(message["content"])
+            st.markdown(message["cards"], unsafe_allow_html=True)
+        else:
+            st.markdown(message["content"])
+
+if prompt := st.chat_input("Find me a property...", key="chat_input_box") or st.session_state.get("prefilled_input"):
+    st.session_state.prefilled_input = None
+
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    with st.chat_message("assistant"):
+        message_placeholder = st.empty()
+        with st.spinner("Searching..."):
+            if data is not None:
+                summary, cards = generate_chatbot_response(prompt, data)
+                message_placeholder.markdown(summary)
+                if cards:
+                    st.markdown(cards, unsafe_allow_html=True)
+                st.session_state.messages.append({"role": "assistant", "content": summary, "cards": cards})
+            else:
+                error_message = "Database is not loaded. Please ensure CSV files are uploaded correctly."
+                message_placeholder.markdown(error_message)
+                st.session_state.messages.append({"role": "assistant", "content": error_message})
